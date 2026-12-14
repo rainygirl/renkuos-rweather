@@ -25,6 +25,12 @@ rweather            # トレイに追加します。再起動後も表示され�
 `pkgman add-repo` が `Operation not supported` で失敗する場合、そのイメージの
 ネットワークキットに TLS がありません。アドレスの `https://` を `http://` に変えてください。
 
+または 1 行のコマンドでも入れられます。アーキテクチャに合うリポジトリを自動で選びます ([説明](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ja.md)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rweather
+```
+
 ## ソースからインストール
 
 Haiku のマシンで:
