@@ -49,4 +49,4 @@ R Weather の一部は AI コーディングツール (Anthropic の Claude) の
 
 ## ライセンス
 
-MIT。開発メモは [AGENTS.md](AGENTS.md) にあります。
+MIT。

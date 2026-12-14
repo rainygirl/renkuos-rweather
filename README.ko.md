@@ -49,4 +49,4 @@ R Weather의 일부는 AI 코딩 도구(Anthropic Claude)의 도움을 받아 �
 
 ## 라이선스
 
-MIT. 개발 기록은 [AGENTS.md](AGENTS.md)에 있습니다.
+MIT.

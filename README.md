@@ -49,4 +49,4 @@ Parts of R Weather were developed with the assistance of AI coding tools
 
 ## License
 
-MIT. Development notes are in [AGENTS.md](AGENTS.md).
+MIT.
