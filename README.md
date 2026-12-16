@@ -5,6 +5,12 @@
 A Deskbar tray weather item for Haiku OS. It shows the current weather and
 temperature next to the clock; click it for details and a short forecast.
 
+- **Offline:** the last forecast is kept in `~/config/settings/RWeather_cache`.
+  It shows up at once when the item starts, and when the network cannot be
+  reached it stays on, marked with its age ("Updated 3 h ago, offline").
+- **On battery:** it refreshes every hour instead of every 15 minutes, and
+  goes back to 15 minutes on AC power (no battery counts as AC).
+
 ![R Weather in the Deskbar tray](docs/deskbar-tray.png)
 
 ## Install with pkgman

@@ -5,6 +5,12 @@
 Haiku OS용 Deskbar 트레이 날씨 항목입니다. 시계 옆에 현재 날씨와 기온을 보여주고,
 누르면 자세한 날씨와 짧은 예보가 나옵니다.
 
+- **오프라인:** 마지막 예보를 `~/config/settings/RWeather_cache`에 저장합니다.
+  항목이 시작되면 그것을 바로 보여주고, 네트워크에 연결할 수 없을 때는 얼마나 지난
+  정보인지 표시하여 계속 보여줍니다("Updated 3 h ago, offline").
+- **배터리 사용 중:** 15분 대신 1시간마다 새로 고치고, AC 전원으로 돌아오면 다시
+  15분마다 새로 고칩니다(배터리가 없으면 AC로 봅니다).
+
 ![Deskbar 트레이의 R Weather](docs/deskbar-tray.png)
 
 ## pkgman으로 설치

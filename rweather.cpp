@@ -14,6 +14,15 @@
 // B_NOT_SUPPORTED there. Open-Meteo still answers on port 80. Nothing sent or
 // received is private: a latitude, a longitude and a public forecast.
 //
+// The last good forecast is kept in ~/config/settings/RWeather_cache. When
+// the item starts it shows that at once and then refreshes; when a refresh
+// fails it keeps showing it, marked with its age ("Updated 3 h ago, offline").
+//
+// On battery power the refresh interval is four times as long (an hour rather
+// than 15 minutes). The battery is read the way R Battery reads it, from the
+// ACPI battery driver at /dev/power/acpi_battery/N; no battery, or one that is
+// not discharging, counts as AC power.
+//
 // Every network request runs on its own thread and reports back with a
 // BMessage. Deskbar's window thread is never blocked on the network; a stalled
 // request would otherwise freeze the whole Deskbar.
@@ -50,12 +59,15 @@
 #include <View.h>
 #include <Window.h>
 
+#include <Drivers.h>
+#include <fcntl.h>
 #include <image.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define APP_SIGNATURE	"application/x-vnd.rainygirl-RWeather"
 #define REPLICANT_NAME	"rweather"
@@ -77,9 +89,11 @@ static const uint32 kMsgSearchDone = 'srdn';
 static const uint32 kMsgPick = 'pick';
 
 // The tick only decides whether a fetch is due; the intervals are below.
+// On battery power both are multiplied by kBatteryFactor.
 static const bigtime_t kTickInterval = 60000000LL;
 static const bigtime_t kRefreshInterval = 15 * 60000000LL;
 static const bigtime_t kRetryInterval = 2 * 60000000LL;
+static const int kBatteryFactor = 4;
 static const bigtime_t kNetworkTimeout = 10000000LL;
 
 static const int kForecastDays = 4;
@@ -187,7 +201,7 @@ HttpGet(const char* host, const char* path, BString* body, BString* error)
 	BString request;
 	request << "GET " << path << " HTTP/1.0\r\n"
 		<< "Host: " << host << "\r\n"
-		<< "User-Agent: RWeather/1.0 (Haiku)\r\n"
+		<< "User-Agent: RWeather/1.1 (Haiku)\r\n"
 		<< "Accept: application/json\r\n"
 		<< "Connection: close\r\n\r\n";
 
@@ -426,6 +440,7 @@ struct Weather {
 	double	dayMax[kForecastDays];
 	double	dayMin[kForecastDays];
 	char	dayName[kForecastDays][4];
+	char	dayDate[kForecastDays][11];		// YYYY-MM-DD, the place's own date
 	bool	fahrenheit;
 };
 
@@ -552,12 +567,235 @@ FetchWeather(const Settings& settings, Weather* weather, BString* error)
 		strcpy(weather->dayName[i], "---");
 		if (date != NULL && (date = strchr(date, '"')) != NULL) {
 			DayName(date + 1, weather->dayName[i]);
+			snprintf(weather->dayDate[i], sizeof(weather->dayDate[i]), "%.10s",
+				date + 1);
 			date = strchr(date + 1, '"');
 			if (date != NULL)
 				date++;
 		}
 	}
 	return true;
+}
+
+
+// ---- the last good forecast, kept for offline use ---------------------------
+
+// Plain text like the settings file. It is only used for the place and the
+// unit it was fetched for, and not once it is older than the forecast reaches.
+static const time_t kCacheMaxAge = kForecastDays * 24 * 3600;
+
+
+static bool
+CachePath(BPath* path)
+{
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, path) != B_OK)
+		return false;
+	return path->Append("RWeather_cache") == B_OK;
+}
+
+
+static void
+SaveCache(const Settings& settings, const Weather& weather, time_t updated)
+{
+	BPath path;
+	if (!CachePath(&path))
+		return;
+	// Write a temporary file and rename it, so a half-written cache is never
+	// read back.
+	BString temporary(path.Path());
+	temporary << ".tmp";
+	FILE* file = fopen(temporary.String(), "w");
+	if (file == NULL)
+		return;
+	fprintf(file, "lat=%.4f\nlon=%.4f\nunit=%c\nupdated=%ld\n"
+		"temp=%.2f\nfeels=%.2f\nhumidity=%.2f\nwind=%.2f\ncode=%ld\n"
+		"isday=%d\n", settings.latitude, settings.longitude,
+		weather.fahrenheit ? 'F' : 'C', (long)updated, weather.temperature,
+		weather.feelsLike, weather.humidity, weather.wind, (long)weather.code,
+		weather.isDay ? 1 : 0);
+	for (int i = 0; i < weather.days; i++) {
+		fprintf(file, "day=%s,%ld,%.2f,%.2f\n",
+			weather.dayDate[i][0] != '\0' ? weather.dayDate[i] : "-",
+			(long)weather.dayCode[i], weather.dayMax[i], weather.dayMin[i]);
+	}
+	bool ok = fclose(file) == 0;
+	if (!ok || rename(temporary.String(), path.Path()) != 0)
+		unlink(temporary.String());
+}
+
+
+static bool
+LoadCache(const Settings& settings, Weather* weather, time_t* updated)
+{
+	BPath path;
+	if (!CachePath(&path))
+		return false;
+	FILE* file = fopen(path.Path(), "r");
+	if (file == NULL)
+		return false;
+
+	memset(weather, 0, sizeof(*weather));
+	double latitude = 999;
+	double longitude = 999;
+	char unit = '?';
+	long when = 0;
+	bool haveTemperature = false;
+	bool haveCode = false;
+	char line[256];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		line[strcspn(line, "\r\n")] = '\0';
+		char* value = strchr(line, '=');
+		if (value == NULL)
+			continue;
+		*value++ = '\0';
+		if (strcmp(line, "lat") == 0)
+			latitude = atof(value);
+		else if (strcmp(line, "lon") == 0)
+			longitude = atof(value);
+		else if (strcmp(line, "unit") == 0)
+			unit = value[0];
+		else if (strcmp(line, "updated") == 0)
+			when = atol(value);
+		else if (strcmp(line, "temp") == 0) {
+			weather->temperature = atof(value);
+			haveTemperature = true;
+		} else if (strcmp(line, "feels") == 0)
+			weather->feelsLike = atof(value);
+		else if (strcmp(line, "humidity") == 0)
+			weather->humidity = atof(value);
+		else if (strcmp(line, "wind") == 0)
+			weather->wind = atof(value);
+		else if (strcmp(line, "code") == 0) {
+			weather->code = (int32)atol(value);
+			haveCode = true;
+		} else if (strcmp(line, "isday") == 0)
+			weather->isDay = atoi(value) != 0;
+		else if (strcmp(line, "day") == 0 && weather->days < kForecastDays) {
+			char date[16];
+			long code;
+			double high;
+			double low;
+			if (sscanf(value, "%15[^,],%ld,%lf,%lf", date, &code, &high, &low)
+					!= 4)
+				continue;
+			int i = weather->days++;
+			weather->dayCode[i] = (int32)code;
+			weather->dayMax[i] = high;
+			weather->dayMin[i] = low;
+			strcpy(weather->dayName[i], "---");
+			if (strcmp(date, "-") != 0) {
+				snprintf(weather->dayDate[i], sizeof(weather->dayDate[i]),
+					"%.10s", date);
+				DayName(date, weather->dayName[i]);
+			}
+		}
+	}
+	fclose(file);
+
+	weather->fahrenheit = unit == 'F';
+	time_t age = time(NULL) - (time_t)when;
+	if (!haveTemperature || !haveCode || when <= 0 || age > kCacheMaxAge
+		|| fabs(latitude - settings.latitude) > 0.001
+		|| fabs(longitude - settings.longitude) > 0.001
+		|| weather->fahrenheit != settings.fahrenheit)
+		return false;
+	*updated = (time_t)when;
+	return true;
+}
+
+
+// "3 h ago" and the like.
+static BString
+AgeText(time_t updated)
+{
+	long seconds = (long)(time(NULL) - updated);
+	if (seconds < 0)
+		seconds = 0;
+	BString text;
+	if (seconds < 60)
+		text = "just now";
+	else if (seconds < 3600)
+		text << (int32)(seconds / 60) << " min ago";
+	else if (seconds < 48 * 3600)
+		text << (int32)(seconds / 3600) << " h ago";
+	else
+		text << (int32)(seconds / 86400) << " days ago";
+	return text;
+}
+
+
+// How many days have passed, by the calendar of this machine, since the
+// forecast was fetched: that many leading days of it are history now.
+static int
+DaysSince(time_t updated)
+{
+	struct tm then;
+	struct tm now;
+	time_t current = time(NULL);
+	localtime_r(&updated, &then);
+	localtime_r(&current, &now);
+	then.tm_hour = now.tm_hour = 12;
+	then.tm_min = now.tm_min = 0;
+	then.tm_sec = now.tm_sec = 0;
+	then.tm_isdst = now.tm_isdst = -1;
+	double days = difftime(mktime(&now), mktime(&then)) / 86400.0;
+	if (days <= 0)
+		return 0;
+	return (int)floor(days + 0.5);
+}
+
+
+// ---- power: on battery or on AC ---------------------------------------------
+
+// From headers/private/device/power_managment.h, as in R Battery.
+enum {
+	kGetBatteryInfo = B_DEVICE_OP_CODES_END + 20002
+};
+
+struct acpi_status_info {
+	uint32	state;
+	uint32	current_rate;
+	uint32	capacity;
+	uint32	voltage;
+};
+
+static const uint32 kBatteryDischarging = 0x01;
+
+
+// True if any ACPI battery is discharging. No battery, or a battery that is
+// charging or full, counts as AC. /dev/power/acpi_ac is not read: a read on
+// it blocks, and this runs on Deskbar's window thread.
+static bool
+OnBatteryPower()
+{
+	for (int index = 0; index < 4; index++) {
+		char path[64];
+		snprintf(path, sizeof(path), "/dev/power/acpi_battery/%d", index);
+		int fd = open(path, O_RDONLY | O_NONBLOCK);
+		if (fd < 0)
+			continue;
+
+		acpi_status_info status;
+		memset(&status, 0, sizeof(status));
+		int32 state = -1;
+		if (ioctl(fd, kGetBatteryInfo, &status, sizeof(status)) == 0)
+			state = (int32)status.state;
+		else {
+			// Older drivers only answer read() with a short text report.
+			char buffer[1024];
+			ssize_t got = read(fd, buffer, sizeof(buffer) - 1);
+			if (got > 0) {
+				buffer[got] = '\0';
+				const char* p = strstr(buffer, "State ");
+				if (p != NULL)
+					state = (int32)atol(p + 6);
+			}
+		}
+		close(fd);
+		if (state >= 0 && (state & kBatteryDischarging) != 0)
+			return true;
+	}
+	return false;
 }
 
 
@@ -837,6 +1075,8 @@ public:
 private:
 	void				Init();
 	void				StartFetch();
+	bool				Offline() const;
+	BString				UpdatedText() const;
 	void				UpdateToolTip();
 	void				ShowMenu(BPoint where);
 	void				CloseLocationWindow();
@@ -856,6 +1096,7 @@ private:
 	bigtime_t			fLastAttempt;
 	bigtime_t			fLastSuccess;
 	time_t				fUpdatedAt;
+	bool				fOnBattery;
 	thread_id			fThread;
 	BMessageRunner*		fRunner;
 	BMessenger			fLocationWindow;
@@ -887,9 +1128,17 @@ WeatherView::Init()
 	fLastAttempt = 0;
 	fLastSuccess = 0;
 	fUpdatedAt = 0;
+	fOnBattery = false;
 	fThread = -1;
 	fRunner = NULL;
 	SetViewColor(B_TRANSPARENT_COLOR);
+
+	// Show the last good forecast at once; AttachedToWindow() refreshes it.
+	time_t updated;
+	if (LoadCache(fSettings, &fWeather, &updated)) {
+		fValid = true;
+		fUpdatedAt = updated;
+	}
 }
 
 
@@ -943,6 +1192,7 @@ WeatherView::AttachedToWindow()
 	font.SetFace(B_BOLD_FACE);
 	SetFont(&font);
 
+	fOnBattery = OnBatteryPower();
 	UpdateToolTip();
 	StartFetch();
 
@@ -998,6 +1248,34 @@ WeatherView::StartFetch()
 }
 
 
+// Showing an earlier forecast because the last refresh failed.
+bool
+WeatherView::Offline() const
+{
+	return fValid && fError.Length() > 0;
+}
+
+
+// "Updated 14:05" for a fresh reading; the age when it is old or offline.
+BString
+WeatherView::UpdatedText() const
+{
+	BString text("Updated ");
+	if (Offline() || time(NULL) - fUpdatedAt >= 3600) {
+		text << AgeText(fUpdatedAt);
+		if (Offline())
+			text << ", offline";
+		return text;
+	}
+	char clock[16];
+	struct tm local;
+	localtime_r(&fUpdatedAt, &local);
+	strftime(clock, sizeof(clock), "%H:%M", &local);
+	text << clock;
+	return text;
+}
+
+
 BString
 WeatherView::FormatTemperature(double value) const
 {
@@ -1014,6 +1292,8 @@ WeatherView::UpdateToolTip()
 	if (fValid) {
 		tip << "\n" << ConditionName(fWeather.code) << ", "
 			<< FormatTemperature(fWeather.temperature);
+		if (Offline() || time(NULL) - fUpdatedAt >= 3600)
+			tip << "\n" << UpdatedText();
 	} else if (fError.Length() > 0)
 		tip << "\n" << fError;
 	else
@@ -1028,11 +1308,18 @@ WeatherView::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case kMsgTick:
 		{
+			// On battery, refresh and retry less often.
+			fOnBattery = OnBatteryPower();
+			int factor = fOnBattery ? kBatteryFactor : 1;
 			bigtime_t now = system_time();
-			if (fValid && now - fLastSuccess >= kRefreshInterval)
+			if (fValid && fError.Length() == 0) {
+				if (now - fLastSuccess >= kRefreshInterval * factor)
+					StartFetch();
+			} else if (now - fLastAttempt >= kRetryInterval * factor)
 				StartFetch();
-			else if (!fValid && now - fLastAttempt >= kRetryInterval)
-				StartFetch();
+			// The age shown in the tooltip moves on.
+			if (Offline())
+				UpdateToolTip();
 			break;
 		}
 
@@ -1048,13 +1335,12 @@ WeatherView::MessageReceived(BMessage* message)
 				fError = "";
 				fLastSuccess = system_time();
 				fUpdatedAt = time(NULL);
+				SaveCache(fSettings, fWeather, fUpdatedAt);
 			} else if (message->FindString("error", &error) == B_OK) {
-				// Keep showing the last good reading; a transient failure
-				// should not blank the tray. Retry sooner, though.
+				// Keep showing the last good reading, marked offline with its
+				// age; a transient failure should not blank the tray. The tick
+				// retries sooner while fError is set.
 				fError = error;
-				if (fValid)
-					fLastSuccess = system_time() - kRefreshInterval
-						+ kRetryInterval;
 			}
 			UpdateToolTip();
 			Invalidate();
@@ -1111,6 +1397,14 @@ WeatherView::MessageReceived(BMessage* message)
 			SaveSettings(fSettings);
 			fValid = false;
 			fError = "";
+			{
+				// Back to a place seen before: its forecast may be cached.
+				time_t updated;
+				if (LoadCache(fSettings, &fWeather, &updated)) {
+					fValid = true;
+					fUpdatedAt = updated;
+				}
+			}
 			UpdateToolTip();
 			Invalidate();
 			StartFetch();
@@ -1183,10 +1477,12 @@ WeatherView::ShowMenu(BPoint where)
 		menu->AddItem(item = new BMenuItem(text.String(), NULL));
 		item->SetEnabled(false);
 
-		if (fWeather.days > 0) {
+		// An old forecast starts with days that are past by now.
+		int first = DaysSince(fUpdatedAt);
+		if (first < fWeather.days) {
 			menu->AddSeparatorItem();
-			for (int i = 0; i < fWeather.days; i++) {
-				text = i == 0 ? "Today" : fWeather.dayName[i];
+			for (int i = first; i < fWeather.days; i++) {
+				text = i == first ? "Today" : fWeather.dayName[i];
 				text << "  " << ConditionName(fWeather.dayCode[i]) << "  "
 					<< (int32)Round(fWeather.dayMax[i]) << DEGREE " / "
 					<< (int32)Round(fWeather.dayMin[i]) << DEGREE;
@@ -1195,12 +1491,13 @@ WeatherView::ShowMenu(BPoint where)
 			}
 		}
 
-		char updated[64];
-		struct tm local;
-		localtime_r(&fUpdatedAt, &local);
-		strftime(updated, sizeof(updated), "Updated %H:%M", &local);
 		menu->AddSeparatorItem();
-		menu->AddItem(item = new BMenuItem(updated, NULL));
+		menu->AddItem(item = new BMenuItem(UpdatedText().String(), NULL));
+		item->SetEnabled(false);
+	}
+	if (fOnBattery) {
+		menu->AddItem(item = new BMenuItem("On battery: updates hourly",
+			NULL));
 		item->SetEnabled(false);
 	}
 	if (fError.Length() > 0) {
@@ -1458,9 +1755,15 @@ PrintWeather()
 
 	Weather weather;
 	BString error;
-	if (!FetchWeather(settings, &weather, &error)) {
+	time_t updated = time(NULL);
+	int first = 0;
+	if (FetchWeather(settings, &weather, &error))
+		SaveCache(settings, weather, updated);
+	else {
 		fprintf(stderr, "%s: %s\n", settings.name, error.String());
-		return 1;
+		if (!LoadCache(settings, &weather, &updated))
+			return 1;
+		first = DaysSince(updated);
 	}
 
 	const char* unit = weather.fahrenheit ? DEGREE "F" : DEGREE "C";
@@ -1471,11 +1774,17 @@ PrintWeather()
 		Round(weather.feelsLike), unit, Round(weather.humidity),
 		Round(weather.wind), weather.fahrenheit ? "mph" : "km/h",
 		weather.isDay ? "day" : "night");
-	for (int i = 0; i < weather.days; i++) {
-		printf("%s  %s  %d / %d%s\n", i == 0 ? "Today" : weather.dayName[i],
+	for (int i = first; i < weather.days; i++) {
+		printf("%s  %s  %d / %d%s\n", i == first ? "Today" : weather.dayName[i],
 			ConditionName(weather.dayCode[i]), Round(weather.dayMax[i]),
 			Round(weather.dayMin[i]), unit);
 	}
+	if (error.Length() > 0)
+		printf("Updated %s, offline\n", AgeText(updated).String());
+	printf("Power: %s, refresh every %d min\n",
+		OnBatteryPower() ? "battery" : "AC",
+		(int)(kRefreshInterval / 60000000LL)
+			* (OnBatteryPower() ? kBatteryFactor : 1));
 	return 0;
 }
 
