@@ -10,6 +10,15 @@ temperature next to the clock; click it for details and a short forecast.
   reached it stays on, marked with its age ("Updated 3 h ago, offline").
 - **On battery:** it refreshes every hour instead of every 15 minutes, and
   goes back to 15 minutes on AC power (no battery counts as AC).
+- **Next 24 hours:** the menu has a small graph of the temperature (line) and
+  the chance of precipitation (bars), hour by hour.
+- **Weather alerts (South Korea):** warnings of the Korea Meteorological
+  Administration (heavy rain, heat wave, typhoon and so on) in force in the
+  place's province put a red mark on the tray icon, are listed in the menu and
+  are announced once each with a notification. The item fetches the national
+  list and picks the province itself, so the request carries no location.
+  For other places there is no keyless source, and the menu says that alerts
+  are not available there.
 
 ![R Weather in the Deskbar tray](docs/deskbar-tray.png)
 
@@ -46,7 +55,8 @@ make deploy         # builds, copies to ~/config/non-packaged/bin and adds it to
 ```
 
 Change the location from the item's menu (**Location...**). Weather data by
-[Open-Meteo.com](https://open-meteo.com) (CC BY 4.0).
+[Open-Meteo.com](https://open-meteo.com) (CC BY 4.0). Weather alerts: Korea
+Meteorological Administration ([weather.go.kr](https://www.weather.go.kr)).
 
 ## AI disclosure
 

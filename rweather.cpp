@@ -14,6 +14,11 @@
 // B_NOT_SUPPORTED there. Open-Meteo still answers on port 80. Nothing sent or
 // received is private: a latitude, a longitude and a public forecast.
 //
+// The menu also draws the next 24 hours (temperature and chance of
+// precipitation) from the same Open-Meteo answer. Official weather alerts
+// come from the Korea Meteorological Administration, for places in South
+// Korea only: see "official weather alerts" below.
+//
 // The last good forecast is kept in ~/config/settings/RWeather_cache. When
 // the item starts it shows that at once and then refreshes; when a refresh
 // fails it keeps showing it, marked with its age ("Updated 3 h ago, offline").
@@ -48,6 +53,7 @@
 #include <MenuItem.h>
 #include <MessageRunner.h>
 #include <NetworkAddress.h>
+#include <Notification.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -75,6 +81,8 @@
 
 // Every weather glyph is one solid color, like the other tray icons.
 static const rgb_color kGlyphColor = { 0, 0, 0, 255 };
+// The one colored mark: a weather alert in force.
+static const rgb_color kAlertColor = { 220, 40, 30, 255 };
 
 static const uint32 kMsgTick = 'tick';
 static const uint32 kMsgWeather = 'wthr';
@@ -97,7 +105,9 @@ static const int kBatteryFactor = 4;
 static const bigtime_t kNetworkTimeout = 10000000LL;
 
 static const int kForecastDays = 4;
+static const int kForecastHours = 24;
 static const int kMaxResults = 10;
+static const int kMaxAlerts = 8;
 
 
 // ---- settings ---------------------------------------------------------------
@@ -201,8 +211,8 @@ HttpGet(const char* host, const char* path, BString* body, BString* error)
 	BString request;
 	request << "GET " << path << " HTTP/1.0\r\n"
 		<< "Host: " << host << "\r\n"
-		<< "User-Agent: RWeather/1.1 (Haiku)\r\n"
-		<< "Accept: application/json\r\n"
+		<< "User-Agent: RWeather/1.2 (Haiku)\r\n"
+		<< "Accept: */*\r\n"
 		<< "Connection: close\r\n\r\n";
 
 	const char* data = request.String();
@@ -441,6 +451,11 @@ struct Weather {
 	double	dayMin[kForecastDays];
 	char	dayName[kForecastDays][4];
 	char	dayDate[kForecastDays][11];		// YYYY-MM-DD, the place's own date
+	// The next hours from the current one, in the place's own time.
+	int32	hours;
+	double	hourTemp[kForecastHours];
+	int32	hourPrecip[kForecastHours];		// chance of precipitation, %
+	int32	hourOfDay[kForecastHours];
 	bool	fahrenheit;
 };
 
@@ -512,8 +527,9 @@ FetchWeather(const Settings& settings, Weather* weather, BString* error)
 		"&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
 		"is_day,weather_code,wind_speed_10m"
 		"&daily=weather_code,temperature_2m_max,temperature_2m_min"
+		"&hourly=temperature_2m,precipitation_probability&forecast_hours=%d"
 		"&timezone=auto&forecast_days=%d%s",
-		settings.latitude, settings.longitude, kForecastDays,
+		settings.latitude, settings.longitude, kForecastHours, kForecastDays,
 		settings.fahrenheit
 			? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
 
@@ -574,6 +590,31 @@ FetchWeather(const Settings& settings, Weather* weather, BString* error)
 				date++;
 		}
 	}
+
+	// The next 24 hours, for the graph. Optional: an answer without them
+	// still gives the current weather and the days.
+	BString hourly;
+	if (JsonSection(body.String(), "hourly", &hourly)) {
+		double precip[kForecastHours];
+		int hours = JsonNumberArray(hourly.String(), "temperature_2m",
+			weather->hourTemp, kForecastHours);
+		int chances = JsonNumberArray(hourly.String(),
+			"precipitation_probability", precip, kForecastHours);
+		BString hourTimes;
+		JsonSection(hourly.String(), "time", &hourTimes);
+		// "2026-12-18T20:00": the hour is after the T.
+		const char* p = hourTimes.String();
+		int stamps = 0;
+		while (stamps < hours && (p = strchr(p, 'T')) != NULL) {
+			weather->hourOfDay[stamps++] = atoi(p + 1);
+			p++;
+		}
+		if (stamps < hours)
+			hours = stamps;
+		for (int i = 0; i < hours; i++)
+			weather->hourPrecip[i] = i < chances ? (int32)Round(precip[i]) : 0;
+		weather->hours = hours;
+	}
 	return true;
 }
 
@@ -617,6 +658,10 @@ SaveCache(const Settings& settings, const Weather& weather, time_t updated)
 		fprintf(file, "day=%s,%ld,%.2f,%.2f\n",
 			weather.dayDate[i][0] != '\0' ? weather.dayDate[i] : "-",
 			(long)weather.dayCode[i], weather.dayMax[i], weather.dayMin[i]);
+	}
+	for (int i = 0; i < weather.hours; i++) {
+		fprintf(file, "hour=%ld,%.2f,%ld\n", (long)weather.hourOfDay[i],
+			weather.hourTemp[i], (long)weather.hourPrecip[i]);
 	}
 	bool ok = fclose(file) == 0;
 	if (!ok || rename(temporary.String(), path.Path()) != 0)
@@ -688,6 +733,17 @@ LoadCache(const Settings& settings, Weather* weather, time_t* updated)
 					"%.10s", date);
 				DayName(date, weather->dayName[i]);
 			}
+		} else if (strcmp(line, "hour") == 0
+			&& weather->hours < kForecastHours) {
+			long hour;
+			double temperature;
+			long precip;
+			if (sscanf(value, "%ld,%lf,%ld", &hour, &temperature, &precip) != 3)
+				continue;
+			int i = weather->hours++;
+			weather->hourOfDay[i] = (int32)hour;
+			weather->hourTemp[i] = temperature;
+			weather->hourPrecip[i] = (int32)precip;
 		}
 	}
 	fclose(file);
@@ -742,6 +798,459 @@ DaysSince(time_t updated)
 	if (days <= 0)
 		return 0;
 	return (int)floor(days + 0.5);
+}
+
+
+// How many of a forecast's leading hours are past by now.
+static int
+HoursSince(time_t updated)
+{
+	long seconds = (long)(time(NULL) - updated);
+	if (seconds <= 0)
+		return 0;
+	return (int)(seconds / 3600);
+}
+
+
+// ---- official weather alerts --------------------------------------------------
+
+// Open-Meteo has no alerts. For South Korea the Korea Meteorological
+// Administration (KMA) publishes the warnings in force on a public page that
+// answers on plain HTTP and needs no key: a table of every warning in the
+// country (kind, level, area, issued, in force from). The whole table is
+// fetched and matched here against the place's own warning area, so the
+// request carries no location at all. Elsewhere there is no keyless source
+// reachable without TLS, and the menu says that alerts are not available.
+//
+// The match is by province (and the island areas KMA treats apart), found
+// from the nearest of a few towns per province; a warning for part of the
+// province, "경기도(수원, 성남)", counts for the whole of it.
+
+struct Alert {
+	char	kind[32];		// as KMA writes it: 호우, 강풍, 한파...
+	char	level[16];		// 예비 (preliminary), 주의보 (advisory), 경보
+	char	area[160];
+	char	issued[24];		// 2026-12-18 16:10
+	char	effective[48];	// 2026-12-19 밤(18~24시)
+};
+
+enum {
+	kAlertsUnknown = 0,		// not checked yet
+	kAlertsUnsupported,		// no alert source for this place
+	kAlertsOK,
+	kAlertsFailed
+};
+
+struct Alerts {
+	int32	status;
+	int32	count;
+	Alert	alert[kMaxAlerts];
+};
+
+// The warning areas: what the area column of a warning that applies to the
+// area contains (any of the |-separated words). The last three are islands
+// that have warnings of their own.
+static const char* const kAlertZones[] = {
+	"서울", "인천", "경기", "강원", "충청북도|충북", "충청남도|충남",
+	"대전", "세종", "전라북도|전북", "전라남도|전남|광주",
+	"경상북도|경북", "대구", "경상남도|경남", "부산", "울산", "제주",
+	"울릉도|독도", "흑산도|홍도", "서해5도"
+};
+static const int kAlertZoneCount = 19;
+static const int kFirstIslandZone = 16;
+
+struct AlertTown {
+	float	latitude;
+	float	longitude;
+	int		zone;
+};
+
+static const AlertTown kAlertTowns[] = {
+	{ 37.57f, 126.98f, 0 },
+	{ 37.46f, 126.70f, 1 }, { 37.75f, 126.49f, 1 },
+	{ 37.26f, 127.03f, 2 }, { 37.66f, 126.83f, 2 }, { 37.74f, 127.05f, 2 },
+	{ 37.42f, 127.13f, 2 }, { 36.99f, 127.09f, 2 }, { 37.76f, 126.78f, 2 },
+	{ 37.27f, 127.44f, 2 }, { 37.83f, 127.51f, 2 }, { 37.32f, 126.83f, 2 },
+	{ 38.10f, 127.07f, 2 }, { 37.49f, 127.49f, 2 }, { 37.89f, 127.20f, 2 },
+	{ 37.88f, 127.73f, 3 }, { 37.34f, 127.92f, 3 }, { 37.75f, 128.88f, 3 },
+	{ 38.21f, 128.59f, 3 }, { 37.52f, 129.11f, 3 }, { 37.16f, 128.99f, 3 },
+	{ 38.15f, 127.31f, 3 }, { 37.69f, 127.89f, 3 }, { 37.18f, 128.46f, 3 },
+	{ 38.07f, 128.17f, 3 },
+	{ 36.64f, 127.49f, 4 }, { 36.99f, 127.93f, 4 }, { 37.13f, 128.19f, 4 },
+	{ 36.49f, 127.73f, 4 }, { 36.17f, 127.78f, 4 },
+	{ 36.81f, 127.15f, 5 }, { 36.45f, 127.12f, 5 }, { 36.33f, 126.61f, 5 },
+	{ 36.78f, 126.45f, 5 }, { 36.19f, 127.10f, 5 }, { 36.60f, 126.66f, 5 },
+	{ 36.75f, 126.30f, 5 }, { 36.79f, 127.00f, 5 },
+	{ 36.35f, 127.38f, 6 },
+	{ 36.48f, 127.29f, 7 },
+	{ 35.82f, 127.15f, 8 }, { 35.97f, 126.74f, 8 }, { 35.95f, 126.96f, 8 },
+	{ 35.57f, 126.86f, 8 }, { 35.42f, 127.39f, 8 }, { 36.01f, 127.66f, 8 },
+	{ 35.44f, 126.70f, 8 },
+	{ 35.16f, 126.85f, 9 }, { 34.81f, 126.39f, 9 }, { 34.76f, 127.66f, 9 },
+	{ 34.95f, 127.49f, 9 }, { 35.02f, 126.71f, 9 }, { 34.57f, 126.60f, 9 },
+	{ 34.31f, 126.76f, 9 }, { 35.28f, 126.51f, 9 }, { 34.61f, 127.28f, 9 },
+	{ 34.49f, 126.26f, 9 },
+	{ 36.02f, 129.34f, 10 }, { 36.57f, 128.73f, 10 }, { 36.12f, 128.34f, 10 },
+	{ 35.86f, 129.22f, 10 }, { 36.81f, 128.62f, 10 }, { 36.41f, 128.16f, 10 },
+	{ 36.14f, 128.11f, 10 }, { 36.99f, 129.40f, 10 }, { 36.42f, 129.37f, 10 },
+	{ 36.59f, 128.19f, 10 }, { 36.44f, 129.06f, 10 },
+	{ 35.87f, 128.60f, 11 },
+	{ 35.23f, 128.68f, 12 }, { 35.18f, 128.11f, 12 }, { 35.23f, 128.89f, 12 },
+	{ 34.85f, 128.43f, 12 }, { 35.69f, 127.91f, 12 }, { 35.50f, 128.75f, 12 },
+	{ 34.88f, 128.62f, 12 }, { 35.07f, 127.75f, 12 }, { 35.57f, 128.17f, 12 },
+	{ 35.18f, 129.08f, 13 }, { 35.24f, 129.22f, 13 },
+	{ 35.54f, 129.31f, 14 },
+	{ 33.50f, 126.53f, 15 }, { 33.25f, 126.56f, 15 }, { 33.46f, 126.93f, 15 },
+	{ 33.29f, 126.16f, 15 },
+	{ 37.48f, 130.90f, 16 },
+	{ 34.68f, 125.43f, 17 },
+	{ 37.97f, 124.71f, 18 }, { 37.66f, 125.70f, 18 }
+};
+
+// Farther than this from every town: not in South Korea.
+static const double kAlertTownRange = 60.0;	// km
+
+
+// The warning area of a place, or -1 where no alert source covers it.
+static int
+AlertZone(double latitude, double longitude)
+{
+	if (latitude < 32.8 || latitude > 38.9 || longitude < 124.0
+		|| longitude > 131.5)
+		return -1;
+	int zone = -1;
+	double best = kAlertTownRange;
+	for (size_t i = 0; i < sizeof(kAlertTowns) / sizeof(kAlertTowns[0]); i++) {
+		double dy = (latitude - kAlertTowns[i].latitude) * 111.0;
+		double dx = (longitude - kAlertTowns[i].longitude) * 111.0
+			* cos(latitude * M_PI / 180.0);
+		double distance = sqrt(dx * dx + dy * dy);
+		if (distance < best) {
+			best = distance;
+			zone = kAlertTowns[i].zone;
+		}
+	}
+	return zone;
+}
+
+
+// True if one of the |-separated words of kAlertZones[zone] is in text.
+static bool
+ZoneNamed(int zone, const char* text)
+{
+	BString words(kAlertZones[zone]);
+	int32 start = 0;
+	while (start <= words.Length()) {
+		int32 end = words.FindFirst('|', start);
+		if (end < 0)
+			end = words.Length();
+		BString word;
+		words.CopyInto(word, start, end - start);
+		if (word.Length() > 0 && strstr(text, word.String()) != NULL)
+			return true;
+		start = end + 1;
+	}
+	return false;
+}
+
+
+// The area column lists areas separated by commas, some with their parts in
+// parentheses: "경기도(수원, 성남), 서울동남권, 남해동부앞바다(부산앞바다)".
+static bool
+AlertCoversZone(const char* area, int zone)
+{
+	const char* p = area;
+	while (*p != '\0') {
+		// One top-level part.
+		const char* start = p;
+		int depth = 0;
+		for (; *p != '\0'; p++) {
+			if (*p == '(')
+				depth++;
+			else if (*p == ')' && depth > 0)
+				depth--;
+			else if (*p == ',' && depth == 0)
+				break;
+		}
+		BString part(start, p - start);
+		part.Trim();
+		if (*p == ',')
+			p++;
+
+		// Sea areas are for ships.
+		if (part.FindFirst("바다") >= 0 || part.FindFirst("해상") >= 0)
+			continue;
+		// An island area belongs to its island only, even when it is written
+		// as part of a province: "전남광주통합시(흑산도.홍도)".
+		int island = -1;
+		if (part.FindFirst("제외") < 0) {
+			for (int i = kFirstIslandZone; i < kAlertZoneCount; i++) {
+				if (ZoneNamed(i, part.String()))
+					island = i;
+			}
+		}
+		if (island >= 0) {
+			if (island == zone)
+				return true;
+			continue;
+		}
+		// Otherwise by the name before the parentheses.
+		int32 open = part.FindFirst('(');
+		if (open >= 0)
+			part.Truncate(open);
+		if (ZoneNamed(zone, part.String()))
+			return true;
+	}
+	return false;
+}
+
+
+// Copies at most size - 1 bytes, not cutting a UTF-8 character in two.
+static void
+CopyText(char* destination, size_t size, const char* source)
+{
+	size_t length = strlen(source);
+	if (length >= size) {
+		length = size - 1;
+		while (length > 0 && ((unsigned char)source[length] & 0xc0) == 0x80)
+			length--;
+	}
+	memcpy(destination, source, length);
+	destination[length] = '\0';
+}
+
+
+// The text of an HTML fragment: tags dropped, the common entities decoded,
+// white space collapsed.
+static void
+HtmlText(const char* start, const char* end, BString* out)
+{
+	out->SetTo("");
+	bool space = false;
+	for (const char* p = start; p < end; p++) {
+		if (*p == '<') {
+			const char* close = strchr(p, '>');
+			if (close == NULL || close >= end)
+				break;
+			p = close;
+			continue;
+		}
+		const char* text = NULL;
+		char c[2];
+		c[0] = *p;
+		c[1] = '\0';
+		if (*p == '&') {
+			static const char* const kEntities[] = {
+				"&amp;", "&", "&lt;", "<", "&gt;", ">", "&nbsp;", " ",
+				"&middot;", "\xc2\xb7", "&quot;", "\"", "&#39;", "'"
+			};
+			for (int i = 0; i < 14; i += 2) {
+				size_t length = strlen(kEntities[i]);
+				if (p + length <= end && strncmp(p, kEntities[i], length) == 0) {
+					text = kEntities[i + 1];
+					p += length - 1;
+					break;
+				}
+			}
+		}
+		if (text == NULL)
+			text = c;
+		if (text[0] == ' ' || text[0] == '\t' || text[0] == '\n'
+			|| text[0] == '\r') {
+			space = out->Length() > 0;
+			continue;
+		}
+		if (space)
+			out->Append(" ");
+		space = false;
+		out->Append(text);
+	}
+}
+
+
+// Reads KMA's table of the warnings in force and keeps those for the zone.
+// False if the page is not what was expected.
+static bool
+ParseKmaAlerts(const char* html, int zone, Alerts* alerts)
+{
+	alerts->count = 0;
+	const char* table = strstr(html, "id=\"current-warnings\"");
+	if (table == NULL) {
+		// With no warning in force there may be no table at all; the page
+		// itself must still be the warnings page.
+		return strstr(html, "기상특보") != NULL;
+	}
+	const char* tableEnd = strstr(table, "</table>");
+	if (tableEnd == NULL)
+		return false;
+	const char* p = strstr(table, "<tbody");
+	if (p == NULL || p > tableEnd)
+		return true;
+
+	while ((p = strstr(p, "<tr")) != NULL && p < tableEnd) {
+		const char* rowEnd = strstr(p, "</tr>");
+		if (rowEnd == NULL || rowEnd > tableEnd)
+			break;
+		BString cell[5];
+		int cells = 0;
+		const char* q = p;
+		while (cells < 5) {
+			const char* td = strstr(q, "<td");
+			if (td == NULL || td > rowEnd)
+				break;
+			const char* content = strchr(td, '>');
+			const char* close = content != NULL ? strstr(content, "</td>")
+				: NULL;
+			if (close == NULL || close > rowEnd)
+				break;
+			HtmlText(content + 1, close, &cell[cells++]);
+			q = close + 5;
+		}
+		p = rowEnd + 5;
+		if (cells < 5 || !AlertCoversZone(cell[2].String(), zone))
+			continue;
+		if (alerts->count >= kMaxAlerts)
+			break;
+		Alert& alert = alerts->alert[alerts->count++];
+		CopyText(alert.kind, sizeof(alert.kind), cell[0].String());
+		CopyText(alert.level, sizeof(alert.level), cell[1].String());
+		CopyText(alert.area, sizeof(alert.area), cell[2].String());
+		CopyText(alert.issued, sizeof(alert.issued), cell[3].String());
+		CopyText(alert.effective, sizeof(alert.effective), cell[4].String());
+	}
+	return true;
+}
+
+
+static void
+FetchAlerts(const Settings& settings, Alerts* alerts)
+{
+	memset(alerts, 0, sizeof(*alerts));
+	int zone = AlertZone(settings.latitude, settings.longitude);
+	if (zone < 0) {
+		alerts->status = kAlertsUnsupported;
+		return;
+	}
+	BString body;
+	BString error;
+	if (HttpGet("www.weather.go.kr", "/w/wnuri-fct2021/weather/warning.do",
+			&body, &error)
+		&& ParseKmaAlerts(body.String(), zone, alerts))
+		alerts->status = kAlertsOK;
+	else {
+		alerts->count = 0;
+		alerts->status = kAlertsFailed;
+	}
+}
+
+
+static const char*
+AlertKindName(const char* kind)
+{
+	static const char* const kKinds[] = {
+		"호우", "Heavy rain", "대설", "Heavy snow", "강풍", "Strong wind",
+		"풍랑", "High seas", "태풍", "Typhoon", "한파", "Cold wave",
+		"폭염", "Heat wave", "건조", "Dry air", "황사", "Yellow dust",
+		"폭풍해일", "Storm surge", "지진해일", "Tsunami", "안개", "Fog"
+	};
+	for (size_t i = 0; i < sizeof(kKinds) / sizeof(kKinds[0]); i += 2) {
+		if (strcmp(kind, kKinds[i]) == 0)
+			return kKinds[i + 1];
+	}
+	return kind;
+}
+
+
+// "Heavy rain warning", "Strong wind advisory", "Cold wave (preliminary)".
+static BString
+AlertTitle(const Alert& alert)
+{
+	BString title(AlertKindName(alert.kind));
+	if (strcmp(alert.level, "경보") == 0)
+		title << " warning";
+	else if (strcmp(alert.level, "주의보") == 0)
+		title << " advisory";
+	else if (strcmp(alert.level, "예비") == 0)
+		title << " (preliminary)";
+	else if (alert.level[0] != '\0')
+		title << " " << alert.level;
+	return title;
+}
+
+
+// What makes one alert different from another: a warning raised from
+// advisory, or issued again, is a new one.
+static BString
+AlertKey(const Alert& alert)
+{
+	BString key;
+	key << alert.kind << "|" << alert.level << "|" << alert.area << "|"
+		<< alert.issued;
+	return key;
+}
+
+
+// The alerts already announced, one key per line, so that a restart of the
+// item (or of the machine) does not announce them again.
+static bool
+SeenAlertsPath(BPath* path)
+{
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, path) != B_OK)
+		return false;
+	return path->Append("RWeather_alerts") == B_OK;
+}
+
+
+// Sends a notification for each alert not announced before, and remembers
+// the alerts now in force.
+static void
+AnnounceNewAlerts(const Alerts& alerts, const char* place)
+{
+	BPath path;
+	if (!SeenAlertsPath(&path))
+		return;
+	BString seen("\n");
+	FILE* file = fopen(path.Path(), "r");
+	if (file != NULL) {
+		char line[512];
+		while (fgets(line, sizeof(line), file) != NULL)
+			seen << line;
+		fclose(file);
+	}
+
+	BString current;
+	for (int i = 0; i < alerts.count; i++) {
+		const Alert& alert = alerts.alert[i];
+		BString key = AlertKey(alert);
+		current << key << "\n";
+		BString line("\n");
+		line << key << "\n";
+		if (seen.FindFirst(line) >= 0)
+			continue;
+
+		BString title("Weather alert: ");
+		title << AlertTitle(alert);
+		BString content(alert.area);
+		if (place != NULL && place[0] != '\0')
+			content << " (" << place << ")";
+		if (alert.effective[0] != '\0')
+			content << "\nFrom " << alert.effective;
+		content << "\nKorea Meteorological Administration";
+		BNotification notification(B_IMPORTANT_NOTIFICATION);
+		notification.SetGroup("R Weather");
+		notification.SetTitle(title);
+		notification.SetContent(content);
+		notification.SetMessageID(key);
+		notification.Send();
+	}
+
+	if (current == seen.String() + 1)
+		return;
+	file = fopen(path.Path(), "w");
+	if (file != NULL) {
+		fputs(current.String(), file);
+		fclose(file);
+	}
 }
 
 
@@ -817,10 +1326,215 @@ fetch_thread(void* data)
 		reply.AddData("weather", B_RAW_TYPE, &weather, sizeof(weather));
 	else
 		reply.AddString("error", error.String());
+	Alerts alerts;
+	FetchAlerts(job->settings, &alerts);
+	reply.AddData("alerts", B_RAW_TYPE, &alerts, sizeof(alerts));
 	job->target.SendMessage(&reply);
 
 	delete job;
 	return 0;
+}
+
+
+// ---- the next 24 hours, drawn in the menu --------------------------------------
+
+static const rgb_color kTemperatureColor = { 214, 84, 36, 255 };
+static const rgb_color kPrecipColor = { 84, 140, 222, 255 };
+static const float kHourWidth = 12.0f;
+
+
+// A menu item that is a small graph: the temperature as a line over bars of
+// the chance of precipitation, with the hours of the day below.
+class HourlyGraphItem : public BMenuItem {
+public:
+						HourlyGraphItem(const Weather& weather, int first);
+
+protected:
+	virtual void		GetContentSize(float* width, float* height);
+	virtual void		DrawContent();
+
+private:
+	Weather				fWeather;
+	int					fFirst;
+};
+
+
+HourlyGraphItem::HourlyGraphItem(const Weather& weather, int first)
+	:
+	BMenuItem("Next 24 hours", NULL),
+	fWeather(weather),
+	fFirst(first)
+{
+	SetEnabled(false);
+}
+
+
+void
+HourlyGraphItem::GetContentSize(float* width, float* height)
+{
+	if (width != NULL)
+		*width = kHourWidth * kForecastHours + 4.0f;
+	if (height != NULL)
+		*height = 96.0f;
+}
+
+
+static rgb_color
+MixColor(rgb_color a, rgb_color b, float amount)
+{
+	rgb_color mixed;
+	mixed.red = (uint8)(a.red + (b.red - a.red) * amount);
+	mixed.green = (uint8)(a.green + (b.green - a.green) * amount);
+	mixed.blue = (uint8)(a.blue + (b.blue - a.blue) * amount);
+	mixed.alpha = 255;
+	return mixed;
+}
+
+
+void
+HourlyGraphItem::DrawContent()
+{
+	BMenu* menu = Menu();
+	if (menu == NULL)
+		return;
+	int count = fWeather.hours - fFirst;
+	if (count < 1)
+		return;
+
+	menu->PushState();
+	rgb_color background = ui_color(B_MENU_BACKGROUND_COLOR);
+	rgb_color text = ui_color(B_MENU_ITEM_TEXT_COLOR);
+	rgb_color dim = MixColor(text, background, 0.45f);
+	menu->SetLowColor(background);
+	menu->SetDrawingMode(B_OP_OVER);
+
+	BFont font(be_plain_font);
+	font.SetSize(be_plain_font->Size() * 0.85f);
+	menu->SetFont(&font);
+	font_height fh;
+	font.GetHeight(&fh);
+	float lineHeight = ceil(fh.ascent + fh.descent);
+
+	BPoint origin = ContentLocation();
+	float left = origin.x + 2.0f;
+	float top = origin.y + 2.0f;
+
+	// Title line, with the legend on the right.
+	int first = fFirst;
+	double high = fWeather.hourTemp[first];
+	double low = high;
+	int highAt = first;
+	int lowAt = first;
+	int wettest = 0;
+	for (int i = first; i < fWeather.hours; i++) {
+		if (fWeather.hourTemp[i] > high) {
+			high = fWeather.hourTemp[i];
+			highAt = i;
+		}
+		if (fWeather.hourTemp[i] < low) {
+			low = fWeather.hourTemp[i];
+			lowAt = i;
+		}
+		if (fWeather.hourPrecip[i] > wettest)
+			wettest = fWeather.hourPrecip[i];
+	}
+	menu->SetHighColor(text);
+	menu->DrawString("Next 24 hours", BPoint(left, top + fh.ascent));
+
+	BString legend;
+	legend << "Precipitation " << (int32)wettest << "% max";
+	float right = left + kHourWidth * kForecastHours;
+	float legendX = right - font.StringWidth(legend.String());
+	menu->SetHighColor(dim);
+	menu->DrawString(legend.String(), BPoint(legendX, top + fh.ascent));
+	menu->SetHighColor(kPrecipColor);
+	menu->FillRect(BRect(legendX - 10, top + fh.ascent - 7, legendX - 4,
+		top + fh.ascent));
+
+	// The plot: bars from the baseline, the line over them.
+	float plotTop = top + lineHeight + 4.0f;
+	float plotBottom = origin.y + 96.0f - lineHeight - 4.0f;
+	float plotHeight = plotBottom - plotTop;
+
+	menu->SetHighColor(MixColor(text, background, 0.85f));
+	menu->StrokeLine(BPoint(left, plotTop + plotHeight / 2),
+		BPoint(right, plotTop + plotHeight / 2), B_MIXED_COLORS);
+	menu->SetHighColor(dim);
+	menu->StrokeLine(BPoint(left, plotBottom), BPoint(right, plotBottom));
+
+	menu->SetHighColor(kPrecipColor);
+	for (int i = 0; i < count; i++) {
+		int chance = fWeather.hourPrecip[first + i];
+		if (chance <= 0)
+			continue;
+		float x = left + i * kHourWidth;
+		float height = plotHeight * chance / 100.0f;
+		if (height < 1.0f)
+			height = 1.0f;
+		menu->FillRect(BRect(x + 2, plotBottom - height, x + kHourWidth - 3,
+			plotBottom - 1));
+	}
+
+	// Room above and below the line for the high and low labels.
+	double range = high - low;
+	if (range < 2.0)
+		range = 2.0;
+	double middle = (high + low) / 2;
+	float lineTop = plotTop + lineHeight + 1;
+	float lineHeightRange = plotHeight - 2 * lineHeight - 2;
+	BPoint points[kForecastHours];
+	for (int i = 0; i < count; i++) {
+		double value = fWeather.hourTemp[first + i];
+		float y = lineTop + lineHeightRange
+			* (float)(0.5 - (value - middle) / range);
+		points[i] = BPoint(left + i * kHourWidth + kHourWidth / 2 - 0.5f, y);
+	}
+	menu->SetHighColor(kTemperatureColor);
+	menu->SetPenSize(2.0f);
+	if (count > 1)
+		menu->StrokePolygon(points, count, false);
+	menu->SetPenSize(1.0f);
+	menu->FillEllipse(points[0], 2.5f, 2.5f);
+
+	// High above its point, low below its point.
+	menu->SetHighColor(text);
+	for (int pass = 0; pass < 2; pass++) {
+		int at = pass == 0 ? highAt : lowAt;
+		if (pass == 1 && lowAt == highAt)
+			break;
+		BString label;
+		label << (int32)Round(fWeather.hourTemp[at]) << DEGREE;
+		float width = font.StringWidth(label.String());
+		BPoint point = points[at - first];
+		float x = point.x - width / 2;
+		if (x < left)
+			x = left;
+		if (x + width > right)
+			x = right - width;
+		float y = pass == 0 ? point.y - 4 : point.y + 4 + fh.ascent;
+		menu->DrawString(label.String(), BPoint(x, y));
+	}
+
+	// Hours of the day, every three.
+	menu->SetHighColor(dim);
+	float labelY = plotBottom + 3 + fh.ascent;
+	for (int i = 0; i < count; i++) {
+		int hour = fWeather.hourOfDay[first + i];
+		if (hour % 3 != 0)
+			continue;
+		char label[8];
+		snprintf(label, sizeof(label), "%02d", hour);
+		float width = font.StringWidth(label);
+		float x = left + i * kHourWidth + kHourWidth / 2 - width / 2;
+		if (x < left)
+			x = left;
+		menu->StrokeLine(BPoint(left + i * kHourWidth + kHourWidth / 2,
+			plotBottom), BPoint(left + i * kHourWidth + kHourWidth / 2,
+			plotBottom + 2));
+		menu->DrawString(label, BPoint(x, labelY));
+	}
+
+	menu->PopState();
 }
 
 
@@ -1088,9 +1802,11 @@ private:
 							rgb_color edge);
 	void				DrawSun(float x, float y, float radius);
 	void				DrawMoon(float x, float y, float radius);
+	void				DrawAlertMark(BRect box);
 
 	Settings			fSettings;
 	Weather				fWeather;
+	Alerts				fAlerts;
 	bool				fValid;
 	BString				fError;
 	bigtime_t			fLastAttempt;
@@ -1124,6 +1840,8 @@ WeatherView::Init()
 {
 	LoadSettings(&fSettings);
 	memset(&fWeather, 0, sizeof(fWeather));
+	memset(&fAlerts, 0, sizeof(fAlerts));
+	fAlerts.status = kAlertsUnknown;
 	fValid = false;
 	fLastAttempt = 0;
 	fLastSuccess = 0;
@@ -1298,6 +2016,11 @@ WeatherView::UpdateToolTip()
 		tip << "\n" << fError;
 	else
 		tip << "\nUpdating...";
+	if (fAlerts.count > 0) {
+		tip << "\n" << AlertTitle(fAlerts.alert[0]);
+		if (fAlerts.count > 1)
+			tip << " (+" << (int32)(fAlerts.count - 1) << " more)";
+	}
 	SetToolTip(tip.String());
 }
 
@@ -1341,6 +2064,17 @@ WeatherView::MessageReceived(BMessage* message)
 				// age; a transient failure should not blank the tray. The tick
 				// retries sooner while fError is set.
 				fError = error;
+			}
+			if (message->FindData("alerts", B_RAW_TYPE, &data, &size) == B_OK
+				&& size == sizeof(Alerts)) {
+				const Alerts* alerts = (const Alerts*)data;
+				// A failed check keeps the alerts last seen.
+				if (alerts->status != kAlertsFailed
+					|| fAlerts.status != kAlertsOK) {
+					memcpy(&fAlerts, alerts, sizeof(Alerts));
+				}
+				if (alerts->status == kAlertsOK)
+					AnnounceNewAlerts(fAlerts, fSettings.name);
 			}
 			UpdateToolTip();
 			Invalidate();
@@ -1397,6 +2131,8 @@ WeatherView::MessageReceived(BMessage* message)
 			SaveSettings(fSettings);
 			fValid = false;
 			fError = "";
+			memset(&fAlerts, 0, sizeof(fAlerts));
+			fAlerts.status = kAlertsUnknown;
 			{
 				// Back to a place seen before: its forecast may be cached.
 				time_t updated;
@@ -1476,6 +2212,38 @@ WeatherView::ShowMenu(BPoint where)
 			<< (fWeather.fahrenheit ? " mph" : " km/h");
 		menu->AddItem(item = new BMenuItem(text.String(), NULL));
 		item->SetEnabled(false);
+	}
+
+	// Alerts in force here, from the last check.
+	if (fAlerts.count > 0) {
+		menu->AddSeparatorItem();
+		for (int i = 0; i < fAlerts.count; i++) {
+			const Alert& alert = fAlerts.alert[i];
+			text = "Alert: ";
+			text << AlertTitle(alert) << ", " << alert.area;
+			menu->AddItem(item = new BMenuItem(text.String(), NULL));
+			item->SetEnabled(false);
+			text = "    ";
+			if (alert.effective[0] != '\0')
+				text << "From " << alert.effective << ", ";
+			text << "issued " << alert.issued;
+			menu->AddItem(item = new BMenuItem(text.String(), NULL));
+			item->SetEnabled(false);
+		}
+		if (fAlerts.status == kAlertsFailed) {
+			menu->AddItem(item = new BMenuItem(
+				"    Could not check for newer alerts", NULL));
+			item->SetEnabled(false);
+		}
+	}
+
+	if (fValid) {
+		// The next 24 hours; a cached forecast starts with hours now past.
+		int firstHour = HoursSince(fUpdatedAt);
+		if (fWeather.hours - firstHour >= 2) {
+			menu->AddSeparatorItem();
+			menu->AddItem(new HourlyGraphItem(fWeather, firstHour));
+		}
 
 		// An old forecast starts with days that are past by now.
 		int first = DaysSince(fUpdatedAt);
@@ -1493,6 +2261,16 @@ WeatherView::ShowMenu(BPoint where)
 
 		menu->AddSeparatorItem();
 		menu->AddItem(item = new BMenuItem(UpdatedText().String(), NULL));
+		item->SetEnabled(false);
+	}
+	if (fAlerts.count == 0 && fAlerts.status != kAlertsUnknown) {
+		if (fAlerts.status == kAlertsOK)
+			text = "No weather alerts (KMA)";
+		else if (fAlerts.status == kAlertsFailed)
+			text = "Weather alerts: could not be checked";
+		else
+			text = "Weather alerts: not available for this place";
+		menu->AddItem(item = new BMenuItem(text.String(), NULL));
 		item->SetEnabled(false);
 	}
 	if (fOnBattery) {
@@ -1672,6 +2450,30 @@ WeatherView::DrawGlyph(BRect box)
 }
 
 
+// A small warning triangle over the glyph's lower right corner, ringed with
+// the tray background like the clouds, while an alert is in force.
+void
+WeatherView::DrawAlertMark(BRect box)
+{
+	float x = box.left;
+	float y = box.top;
+	BPoint triangle[] = {
+		BPoint(x + 12.0f, y + 8.0f), BPoint(x + 16.5f, y + 15.5f),
+		BPoint(x + 7.5f, y + 15.5f)
+	};
+	SetDrawingMode(B_OP_OVER);
+	SetPenSize(2.0f);
+	SetHighColor(LowColor());
+	StrokePolygon(triangle, 3);
+	SetPenSize(1.0f);
+	SetHighColor(kAlertColor);
+	FillPolygon(triangle, 3);
+	SetHighColor(255, 255, 255);
+	StrokeLine(BPoint(x + 12, y + 10.5f), BPoint(x + 12, y + 12.5f));
+	StrokeLine(BPoint(x + 12, y + 14), BPoint(x + 12, y + 14));
+}
+
+
 void
 WeatherView::Draw(BRect updateRect)
 {
@@ -1680,6 +2482,8 @@ WeatherView::Draw(BRect updateRect)
 	BRect bounds = Bounds();
 	float top = floor((bounds.Height() - 15.0f) / 2.0f);
 	DrawGlyph(BRect(0, top, 15, top + 15));
+	if (fAlerts.count > 0)
+		DrawAlertMark(BRect(0, top, 15, top + 15));
 
 	BString text;
 	if (fValid)
@@ -1757,6 +2561,7 @@ PrintWeather()
 	BString error;
 	time_t updated = time(NULL);
 	int first = 0;
+	int firstHour = 0;
 	if (FetchWeather(settings, &weather, &error))
 		SaveCache(settings, weather, updated);
 	else {
@@ -1764,6 +2569,7 @@ PrintWeather()
 		if (!LoadCache(settings, &weather, &updated))
 			return 1;
 		first = DaysSince(updated);
+		firstHour = HoursSince(updated);
 	}
 
 	const char* unit = weather.fahrenheit ? DEGREE "F" : DEGREE "C";
@@ -1779,8 +2585,31 @@ PrintWeather()
 			ConditionName(weather.dayCode[i]), Round(weather.dayMax[i]),
 			Round(weather.dayMin[i]), unit);
 	}
+	if (firstHour < weather.hours) {
+		printf("Next 24 hours (temperature, chance of precipitation):\n");
+		for (int i = firstHour; i < weather.hours; i++) {
+			printf("  %02d:00 %3d%s %3d%%%s", (int)weather.hourOfDay[i],
+				Round(weather.hourTemp[i]), unit, (int)weather.hourPrecip[i],
+				(i - firstHour) % 4 == 3 || i + 1 == weather.hours ? "\n" : "");
+		}
+	}
 	if (error.Length() > 0)
 		printf("Updated %s, offline\n", AgeText(updated).String());
+
+	Alerts alerts;
+	FetchAlerts(settings, &alerts);
+	if (alerts.status == kAlertsUnsupported)
+		printf("Weather alerts: not available for this place\n");
+	else if (alerts.status == kAlertsFailed)
+		printf("Weather alerts: could not be checked\n");
+	else if (alerts.count == 0)
+		printf("No weather alerts (KMA)\n");
+	for (int i = 0; i < alerts.count; i++) {
+		const Alert& alert = alerts.alert[i];
+		printf("Alert: %s, %s; from %s, issued %s\n",
+			AlertTitle(alert).String(), alert.area, alert.effective,
+			alert.issued);
+	}
 	printf("Power: %s, refresh every %d min\n",
 		OnBatteryPower() ? "battery" : "AC",
 		(int)(kRefreshInterval / 60000000LL)

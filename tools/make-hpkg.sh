@@ -22,7 +22,7 @@
 #              haiku-builder, /root/renku-arm64-work/generated.arm64)
 set -eu
 
-VERSION=1.1.0
+VERSION=1.2.0
 REVISION=${REVISION:-1}
 ARM64_CONTAINER=${ARM64_CONTAINER:-haiku-builder}
 ARM64_GENERATED=${ARM64_GENERATED:-/root/renku-arm64-work/generated.arm64}
@@ -65,7 +65,7 @@ name		$name
 version		$VERSION-$REVISION
 architecture	$arch
 summary		"Deskbar tray weather"
-description	"R Weather shows the current weather and temperature in the Deskbar tray, next to the clock, from Open-Meteo. Click it for the details (feels like, humidity, wind) and a short forecast, to refresh, to change the place or to switch between Celsius and Fahrenheit. The last forecast is kept on disk: it is shown at once when the item starts and, marked with its age, whenever the network is unreachable. On battery power it refreshes every hour instead of every 15 minutes. Run rweather once to add the tray item and rweather --remove to take it away; rweather --print prints the weather in a terminal. Weather data by Open-Meteo.com (CC BY 4.0)."
+description	"R Weather shows the current weather and temperature in the Deskbar tray, next to the clock, from Open-Meteo. Click it for the details (feels like, humidity, wind) and a short forecast, to refresh, to change the place or to switch between Celsius and Fahrenheit. The last forecast is kept on disk: it is shown at once when the item starts and, marked with its age, whenever the network is unreachable. The menu also has a graph of the next 24 hours (temperature and chance of precipitation). In South Korea, weather warnings of the Korea Meteorological Administration for the place put a mark on the tray icon, are listed in the menu and are announced with a notification. On battery power it refreshes every hour instead of every 15 minutes. Run rweather once to add the tray item and rweather --remove to take it away; rweather --print prints the weather in a terminal. Weather data by Open-Meteo.com (CC BY 4.0); weather alerts by the Korea Meteorological Administration."
 packager	"${PACKAGER:-RENKU <renku@localhost>}"
 vendor		"${VENDOR:-RENKU}"
 copyrights {
